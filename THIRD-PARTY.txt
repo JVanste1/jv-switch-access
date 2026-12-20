@@ -1,0 +1,39 @@
+JV Switch Access uses these parts, made by other people. Thank you to all of them.
+The full license texts are in the "licenses" folder.
+
+Part                        License                          Text
+--------------------------  -------------------------------  ------------------------
+Python 3.14                 PSF License                      Python.txt
+Tcl/Tk 9.0 (the windows)    Tcl/Tk License                   Python.txt
+pyspellchecker 0.9.1        MIT                              pyspellchecker.txt
+  (and its English word list, made from OpenSubtitles text)
+pystray 0.19.5              LGPL-3.0                         pystray-LGPL-3.0.txt,
+                                                             pystray-GPL-3.0.txt
+Pillow 13.0.0               MIT-CMU, and its own parts       Pillow.txt
+six 1.17.0                  MIT                              six.txt
+PyInstaller 6.22.3 starter  GPL-2.0 with an exception that   PyInstaller.txt
+                            allows use in any program
+OpenSSL 3 (libcrypto)       Apache-2.0                       Apache-2.0.txt
+bzip2, libffi, Zstandard    BSD and MIT style                Python.txt
+XZ (liblzma), LibTomMath    Public domain / 0BSD             -
+zlib                        zlib License                     see below
+Microsoft Visual C++        Microsoft's terms for            Python.txt
+  runtime files             redistributable files
+
+pystray (LGPL-3.0) is used without changes. Its source is at
+https://github.com/moses-palmer/pystray. You may replace it with your own changed version:
+this program's full source and build steps are in the "source" folder and on GitHub.
+
+zlib: Copyright (C) 1995-2026 Jean-loup Gailly and Mark Adler. This software is provided
+'as-is', without any express or implied warranty. In no event will the authors be held liable for
+any damages arising from the use of this software. Permission is granted to anyone to use this
+software for any purpose, including commercial applications, and to alter it and redistribute it
+freely, subject to the following restrictions: 1. The origin of this software must not be
+misrepresented; you must not claim that you wrote the original software. If you use this software
+in a product, an acknowledgment in the product documentation would be appreciated but is not
+required. 2. Altered source versions must be plainly marked as such, and must not be
+misrepresented as being the original software. 3. This notice may not be removed or altered from
+any source distribution.
+
+Windows, Word, Outlook, Excel, Chrome and Swifty are trademarks of their owners, who didn't make
+or approve this program.
