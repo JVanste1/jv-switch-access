@@ -25,9 +25,15 @@ Any one of these:
 Only one switch is needed. Scanning is automatic.
 
 ## Installing
-Download `JV-Switch-Access-Setup-1.0.exe` from **Releases** on this project's GitHub page and run it.
-You don't need administrator permission. Windows may say the publisher is unknown, because the
-installer isn't signed.
+Download `JV-Switch-Access-Setup-1.1.exe` from **Releases** on this project's GitHub page and run it.
+Windows may say the publisher is unknown, because the installer isn't signed.
+
+Setup first asks if it should also work in programs that run as administrator:
+- **No:** it works in regular programs, and needs no administrator permission.
+- **Yes:** it works in administrator programs too. Windows asks for permission once, during setup, so
+  you may need someone to press Yes. Your Windows account needs to be an administrator.
+
+To change your answer from No to Yes later, run the installer again.
 
 To try it without a switch, press the **Pause** key on a regular keyboard.
 
@@ -42,7 +48,8 @@ Right-click its icon by the clock to close it. Remove it in Windows Settings, un
   user folder. That can include things like names. Delete that folder to erase them.
 
 ## Limits
-- It can't type into programs that run as administrator, or on the Windows sign-in screen.
+- It works in programs that run as administrator only if you choose Yes during setup.
+- It can't type on the Windows sign-in screen.
 - The word guesses are in English.
 
 ## License

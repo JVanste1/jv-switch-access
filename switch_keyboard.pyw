@@ -73,10 +73,46 @@ user32.GetAncestor.restype = wintypes.HWND
 user32.GetForegroundWindow.restype = wintypes.HWND
 user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 
+# ---- working in administrator programs (a choice in the installer) ----
+ADMIN_TASK = "JV Switch Access"  # the sign-in task the installer makes; it starts this as administrator
+SHOW_FLAG = os.path.join(os.environ.get("USERPROFILE", os.path.expanduser("~")), "JV Switch Access", "show_now.txt")
+
+
+def hand_to_admin_task():
+    """When set up to run as administrator but opened the ordinary way (from its icon), ask
+    Windows to run the sign-in task instead. True if that worked and this copy can close."""
+    here = os.path.dirname(sys.executable)
+    if not getattr(sys, "frozen", False) or ctypes.windll.shell32.IsUserAnAdmin() \
+            or not os.path.exists(os.path.join(here, "run-as-administrator.txt")):
+        return False
+    import subprocess
+    try:
+        if "--show" in sys.argv:  # a task can't be given "--show", so leave a note for it
+            os.makedirs(os.path.dirname(SHOW_FLAG), exist_ok=True)
+            with open(SHOW_FLAG, "w") as f:
+                f.write("show")
+        schtasks = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "schtasks.exe")
+        return subprocess.run([schtasks, "/run", "/tn", ADMIN_TASK], capture_output=True, timeout=15,
+                              stdin=subprocess.DEVNULL, creationflags=0x08000000).returncode == 0
+    except Exception:
+        return False
+
+
+def show_asked():
+    """True if the keyboard should show right away."""
+    try:
+        return "--show" in sys.argv or time.time() - os.path.getmtime(SHOW_FLAG) < 20
+    except OSError:
+        return False
+
+
+if not os.environ.get("SWITCH_KEYBOARD_TEST") and hand_to_admin_task():
+    sys.exit(0)
+
 # ---- only one copy running at a time ----
 if not os.environ.get("SWITCH_KEYBOARD_TEST"):  # tests run beside the real keyboard
     _mutex = kernel32.CreateMutexW(None, False, "SwitchKeyboard.SingleInstance")
-    if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+    if kernel32.GetLastError() in (183, 5):  # already running (5: and running as administrator)
         sys.exit(0)
 
 try:
@@ -576,7 +612,7 @@ def work_area():
 
 
 APP_NAME = "JV Switch Access"
-VERSION = "1.0"
+VERSION = "1.1"
 
 
 # =====================================================================
@@ -2160,4 +2196,4 @@ if __name__ == "__main__":
     page = "mouse"  # starts on the Mouse page; after that it opens on the last page used
     if "--page" in sys.argv:
         page = sys.argv[sys.argv.index("--page") + 1]
-    SwitchKeyboard(start_page=page, start_visible="--show" in sys.argv).run()
+    SwitchKeyboard(start_page=page, start_visible=show_asked()).run()
