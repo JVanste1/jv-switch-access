@@ -1,5 +1,5 @@
 ; Installer for JV Switch Access  (build: ISCC installer.iss)
-#define AppVersion "1.1"
+#define AppVersion "1.2"
 #define AppGuid "{B2D4F0A7-3C65-4E0B-8F1D-71C9A5E2D346}"
 
 [Setup]

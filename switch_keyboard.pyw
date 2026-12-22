@@ -71,6 +71,8 @@ user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
 user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
 user32.GetAncestor.restype = wintypes.HWND
 user32.GetForegroundWindow.restype = wintypes.HWND
+user32.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
+user32.FindWindowExW.restype = wintypes.HWND
 user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 
 # ---- working in administrator programs (a choice in the installer) ----
@@ -162,6 +164,49 @@ def load_json(path, default):
         return data
     except Exception:
         return dict(default) if isinstance(default, dict) else default
+
+
+def load_saved(path, default):
+    """Read one of your saved files. If it can't be read, use yesterday's spare copy (in the
+    "backup" folder) instead of starting over empty, and keep the unreadable one as .bad."""
+    import shutil
+    spare = os.path.join(DATA_DIR, "backup", os.path.basename(path))
+
+    def merged(data):
+        return {**default, **data}
+
+    def read(p):
+        with open(p, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("not a dictionary")
+        return data
+
+    if not os.path.exists(path) and not os.path.exists(spare):
+        return dict(default)
+    for attempt in range(4):  # another program (antivirus, a backup) may have it open for a moment
+        try:
+            data = read(path)
+        except Exception:
+            time.sleep(0.25)
+            continue
+        try:  # a spare copy, at most once a day
+            if data and (not os.path.exists(spare) or time.time() - os.path.getmtime(spare) > 86400):
+                os.makedirs(os.path.dirname(spare), exist_ok=True)
+                shutil.copyfile(path, spare + ".tmp")
+                os.replace(spare + ".tmp", spare)
+        except Exception:
+            pass
+        return merged(data)
+    try:
+        if os.path.exists(path):
+            shutil.copyfile(path, path + ".bad")
+    except Exception:
+        pass
+    try:
+        return merged(read(spare))
+    except Exception:
+        return dict(default)
 
 
 def save_json(path, data):
@@ -600,6 +645,119 @@ def clickable_at(x, y):
     return clickable_box(x, y) is not None
 
 
+# ---------------------------------------------------------------- password boxes
+# What's typed in a password box is never remembered or used for guesses.
+class _GUITHREADINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("flags", wintypes.DWORD), ("hwndActive", wintypes.HWND),
+                ("hwndFocus", wintypes.HWND), ("hwndCapture", wintypes.HWND), ("hwndMenuOwner", wintypes.HWND),
+                ("hwndMoveSize", wintypes.HWND), ("hwndCaret", wintypes.HWND), ("rcCaret", wintypes.RECT)]
+
+
+def _protected(acc, child):
+    """Does this accessible object say it's a password box?"""
+    out = _VARIANT()
+    return _com(acc, 14, ctypes.HRESULT, _VARIANT, ctypes.POINTER(_VARIANT))(acc, child, ctypes.byref(out)) == 0 \
+        and out.vt == 3 and bool(out.val & 0x20000000)  # STATE_SYSTEM_PROTECTED
+
+
+def window_has_password_focus(hwnd):
+    """True when the box being typed in, inside this window, is a password box."""
+    cls = ctypes.create_unicode_buffer(64)
+    user32.GetClassNameW(wintypes.HWND(hwnd), cls, 64)
+    if "edit" in cls.value.lower() and user32.GetWindowLongW(hwnd, -16) & 0x20:  # ES_PASSWORD
+        return True
+    if not _oleacc:
+        return False
+    acc = ctypes.c_void_p()
+    if _oleacc.AccessibleObjectFromWindow(wintypes.HWND(hwnd), wintypes.DWORD(0xFFFFFFFC),  # OBJID_CLIENT
+                                          ctypes.byref(_IID_IAccessible), ctypes.byref(acc)) != 0 or not acc.value:
+        return False
+    a, me = acc.value, _VARIANT(vt=3, val=0)
+    try:
+        for _ in range(8):  # follow the focus down to the box itself
+            if _protected(a, me):
+                return True
+            out = _VARIANT()
+            if _com(a, 18, ctypes.HRESULT, ctypes.POINTER(_VARIANT))(a, ctypes.byref(out)) != 0:
+                return False
+            if out.vt == 3:  # a simple child, or 0 for the object itself
+                return out.val & 0xFFFFFFFF != 0 and _protected(a, _VARIANT(vt=3, val=out.val & 0xFFFFFFFF))
+            if out.vt != 9 or not out.val:  # VT_DISPATCH
+                return False
+            nxt = ctypes.c_void_p()
+            try:
+                _com(out.val, 0, ctypes.HRESULT, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(
+                    out.val, ctypes.addressof(_IID_IAccessible), ctypes.byref(nxt))
+            finally:
+                _release(out.val)
+            if not nxt.value:
+                return False
+            _release(a)
+            a = nxt.value
+        return False
+    except OSError:
+        return False
+    finally:
+        _release(a)
+
+
+def typing_in_password_box():
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd:
+        return False
+    info = _GUITHREADINFO(cbSize=ctypes.sizeof(_GUITHREADINFO))
+    user32.GetGUIThreadInfo(user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), None), ctypes.byref(info))
+    return in_password_box(info.hwndFocus or hwnd)
+
+
+def in_password_box(hwnd):
+    if window_has_password_focus(hwnd):
+        return True
+    cls = ctypes.create_unicode_buffer(64)
+    user32.GetClassNameW(wintypes.HWND(hwnd), cls, 64)
+    if cls.value.startswith("Chrome_WidgetWin"):  # Chrome and programs built on it: ask the web page itself
+        page = None
+        while True:
+            page = user32.FindWindowExW(hwnd, page, "Chrome_RenderWidgetHostHWND", None)
+            if not page:
+                break
+            if user32.IsWindowVisible(wintypes.HWND(page)) and window_has_password_focus(page):
+                return True
+    return False
+
+
+class PasswordCheck:
+    """Asks in the background, so a program that isn't answering can't freeze the keyboard."""
+    def __init__(self):
+        import threading
+        self.want, self.done, self.busy, self.answer = threading.Event(), threading.Event(), False, None
+        threading.Thread(target=self.work, daemon=True).start()
+
+    def work(self):
+        try:
+            _ole32.CoInitialize(None)
+        except Exception:
+            pass
+        while True:
+            self.want.wait()
+            self.want.clear()
+            try:
+                self.answer = typing_in_password_box()
+            except Exception:
+                self.answer = False
+            self.busy = False
+            self.done.set()
+
+    def ask(self, wait=0.15):
+        """True or False, or None if the program didn't answer in time."""
+        if self.busy:
+            return None
+        self.busy = True
+        self.done.clear()
+        self.want.set()
+        return self.answer if self.done.wait(wait) else None
+
+
 def virtual_screen():
     return (user32.GetSystemMetrics(76), user32.GetSystemMetrics(77),
             user32.GetSystemMetrics(78), user32.GetSystemMetrics(79))
@@ -612,7 +770,7 @@ def work_area():
 
 
 APP_NAME = "JV Switch Access"
-VERSION = "1.1"
+VERSION = "1.2"
 
 
 # =====================================================================
@@ -815,6 +973,7 @@ BASE_PAIRS = {
     "was": "a the not",
 }
 
+NEW_WORD_TIMES = 3  # a word that isn't in the dictionary is offered after it's been typed this often
 PAIRS_FILE = os.path.join(DATA_DIR, "learned_pairs.json")
 NAMES_FILE = os.path.join(DATA_DIR, "names.json")  # {word: times typed with a capital mid-sentence}
 NAME_FORMS_FILE = os.path.join(DATA_DIR, "name_forms.json")  # {"mcdonald": "McDonald"}: capitals inside a name
@@ -970,7 +1129,7 @@ def power_off(what):
     subprocess.Popen(["shutdown", flag, "/t", "0"], creationflags=0x08000000)
 
 
-CONFIRM_TEXT = {"shutdown": "Shut down the computer?", "restart": "Restart the computer?"}
+CONFIRM_TEXT = {"close": "Close the keyboard?", "shutdown": "Shut down the computer?", "restart": "Restart the computer?"}
 confirm_what = "shutdown"  # set before showing the Are-you-sure page
 
 
@@ -1019,13 +1178,13 @@ def no_activate(widget, click_through=False):
 # =====================================================================
 class SwitchKeyboard:
     def __init__(self, start_page="letters", start_visible=False):
-        self.settings = load_json(SETTINGS_FILE, DEFAULTS)
+        self.settings = load_saved(SETTINGS_FILE, DEFAULTS)
         if self.settings.get("position") not in POSITIONS:
             self.settings["position"] = DEFAULTS["position"]
-        self.learned = load_json(WORDS_FILE, {})
-        self.pairs = load_json(PAIRS_FILE, {})  # {previous word: {next word: count}}
-        self.names = load_json(NAMES_FILE, {})  # words you write with a capital (names)
-        self.name_forms = load_json(NAME_FORMS_FILE, {})  # exact spellings like McDonald
+        self.learned = load_saved(WORDS_FILE, {})
+        self.pairs = load_saved(PAIRS_FILE, {})  # {previous word: {next word: count}}
+        self.names = load_saved(NAMES_FILE, {})  # words you write with a capital (names)
+        self.name_forms = load_saved(NAME_FORMS_FILE, {})  # exact spellings like McDonald
         self.base_pairs = {p: {w: len(ws.split()) - i for i, w in enumerate(ws.split())}
                            for p, ws in BASE_PAIRS.items() if ws}
         self.prev_word = "<s>"  # the last finished word, for next-word guesses
@@ -1076,6 +1235,12 @@ class SwitchKeyboard:
         self.mode = "scan"  # scan / move / spin / scroll
         self.level, self.r, self.g, self.k, self.loops = "row", 0, 0, 0, 0
         self.shift = self.ctrl = self.alt = False
+        self.auto_shift = False  # Shift came on by itself after . ? ! (only for the next letter or guess)
+        self.sentence_ended = False  # . ? ! typed right after a word: Shift comes on at the next space
+        self.password_check = PasswordCheck()
+        self.skip_learn = False  # couldn't tell if it's a password box: don't remember this word
+        self.fix_cache = {}      # spelling fixes already looked up: {typed letters: words}
+        self.fix_q = None
         self.buffer = ""
         self.auto_space = False  # True right after a guessed word typed "word "
         self.last_word = None    # the word just finished, for ⌫ to pick back up
@@ -1139,16 +1304,15 @@ class SwitchKeyboard:
             self.show()
 
     def tray_close(self):
-        from tkinter import messagebox
-        top = tk.Toplevel(self.root)
-        top.withdraw()
-        top.attributes("-topmost", True)
-        sure = messagebox.askyesno(f"Close {APP_NAME}",
-                                   f"Close {APP_NAME}?\n\nYou won't be able to type with your switch "
-                                   "until it's opened again.", parent=top, default="no")
-        top.destroy()
-        if sure:
-            self.quit_app()
+        """Ask on a page the switch can answer (a Windows question box would block the switch)."""
+        global confirm_what
+        if self.mode != "scan":
+            return
+        confirm_what = "close"
+        self.page = "confirm"
+        self.build()
+        self.show()
+
 
     def quit_app(self):
         self.closing = True
@@ -1502,8 +1666,16 @@ class SwitchKeyboard:
     def mods(self):
         return [m for m in ("ctrl", "alt") if getattr(self, m)]
 
+    def key_mods(self):
+        """Ctrl, Alt and Shift for a key press. A Shift that came on by itself doesn't count."""
+        return self.mods() + (["shift"] if self.shift and not self.auto_shift else [])
+
     def clear_mods(self):
-        self.shift = self.ctrl = self.alt = False
+        self.shift = self.ctrl = self.alt = self.auto_shift = False
+
+    def secret(self):
+        """True in a password box; None if there was no answer in time."""
+        return self.password_check.ask()
 
     def do(self, action):
         name = action if isinstance(action, str) else action[0]
@@ -1513,6 +1685,8 @@ class SwitchKeyboard:
                   and self.last_word and not self.mods() and not self.shift)
         if name not in ("char", "word", "shift", "ctrl", "alt", "page", "set", "cancel"):
             self.auto_space = False  # cursor moved or text changed some other way
+        if name not in ("char", "shift", "ctrl", "alt", "page", "set", "cancel"):
+            self.sentence_ended = False
         if name in ("arrow", "esc", "keys", "app", "close", "click", "double", "hold",
                     "letgo", "rclick", "move", "spin", "scroll"):
             self.prev_word = None  # moved somewhere else: the last word no longer applies
@@ -1521,11 +1695,25 @@ class SwitchKeyboard:
 
         if name == "char":
             ch = action[1]
+            mods = self.mods()
+            secret = False if mods else self.secret()
+            if secret and self.auto_shift:
+                self.shift = self.auto_shift = False
             if ch.isalpha() and self.shift:
                 ch = ch.upper()
-            mods = self.mods()
+            if secret:  # password box: type it plainly and remember nothing
+                type_text(ch)
+                if ch.isalpha():
+                    self.shift = False
+                self.buffer, self.last_word, self.prev_word, self.auto_space = "", None, None, False
+                self.sentence_ended = False
+                self.update_predictions()
+                return "hide"
+            if secret is None:
+                self.skip_learn = True
             if mods:
-                char_with_mods(ch.lower() if ch.isalpha() else ch, mods + (["shift"] if self.shift else []))
+                self.sentence_ended = False
+                char_with_mods(ch.lower() if ch.isalpha() else ch, self.key_mods())
                 self.buffer = ""
                 self.clear_mods()
                 self.auto_space = False
@@ -1536,7 +1724,7 @@ class SwitchKeyboard:
                 self.track_char(ch)
                 self.last_word = None  # ⌫ now would remove the space after the mark
                 if ch in SENTENCE_END:
-                    self.shift = True  # next word starts with a capital
+                    self.shift = self.auto_shift = True  # next word starts with a capital
             else:
                 if not ch.isalpha() and ch != "'" and self.buffer in I_WORDS:
                     # "i " -> "I ", "i'm " -> "I'm ": swap the small i for a capital
@@ -1546,10 +1734,18 @@ class SwitchKeyboard:
                     type_text(self.buffer)
                 type_text(ch)
                 if ch.isalpha():
-                    self.shift = False
+                    self.shift = self.auto_shift = False
                 self.track_char(ch)
                 # a space from the space key counts too: "hello " + "." -> "hello. "
                 self.auto_space = ch == " "
+                # "hello." + space: next word starts with a capital (but not in google.com or 3.5)
+                if ch in SENTENCE_END:
+                    self.sentence_ended = True
+                elif ch == " " and self.sentence_ended:
+                    self.shift = self.auto_shift = True
+                    self.sentence_ended = False
+                elif ch not in "'\")":  # a closing quote or ) may come before the space
+                    self.sentence_ended = False
             self.update_predictions()
             return "hide"
 
@@ -1563,18 +1759,20 @@ class SwitchKeyboard:
 
         if name in ("shift", "ctrl", "alt"):
             setattr(self, name, not getattr(self, name))
+            if name == "shift":
+                self.auto_shift = False  # this one was chosen
             return "restart"
 
         if name == "arrow":
             # arrows keep going until the next switch press
-            mods = self.mods() + (["shift"] if self.shift else [])
+            mods = self.key_mods()
             self.buffer = ""
             self.start_repeat(VK[action[1]], mods)
             return "busy"
 
         if name in ("enter", "tab", "bksp", "esc", "del"):
             vkname = name
-            mods = self.mods() + (["shift"] if self.shift else [])
+            mods = self.key_mods()
             press_vk(VK[vkname], mods, vkname in EXTENDED_KEYS)
             if resume:
                 self.buffer, self.prev_word = self.last_word, self.last_prev
@@ -1654,7 +1852,10 @@ class SwitchKeyboard:
             self.page = "mouse"
             self.build()
             if action[1] == "yes":
-                power_off(what)
+                if what == "close":
+                    self.root.after(50, self.quit_app)
+                else:
+                    power_off(what)
             return "hide"
 
         if name == "move":
@@ -1864,6 +2065,9 @@ class SwitchKeyboard:
                 self.prev_word = "<s>"  # new sentence
 
     def learn(self, word):
+        if self.skip_learn:
+            self.skip_learn, self.prev_word = False, None
+            return
         w = word.lower().strip("'")
         if len(w) < 2 and w not in ("a", "i"):
             return
@@ -1886,20 +2090,28 @@ class SwitchKeyboard:
             save_json(PAIRS_FILE, self.pairs)
         self.prev_word = w
 
-    def score(self, w):
-        # your own words first, then the starter list, then how common the word is
-        s = (self.learned.get(w, 0) * 100000 + self.base_score.get(w, 0) * 100
-             + int(math.log10(self.freq.get(w, 0) + 1) * 10)
-             + min(self.names.get(w, 0), 50) * 2000)  # names (contacts) come up easily
+    def start_scoring(self):
+        """Totals that score() needs, worked out once for each new set of guesses."""
         p = self.prev_word
-        if p:
-            # words that follow the last word get pushed to the front
-            s += self.pairs.get(p, {}).get(w, 0) * 10000000
-            s += self.base_pairs.get(p, {}).get(w, 0) * 1000000
-        return s
+        self.after_prev = self.pairs.get(p, {}) if p else {}
+        self.after_base = self.base_pairs.get(p, {}) if p else {}
+        self.after_total = sum(self.after_prev.values()) + 0.3 * sum(self.after_base.values())
+        self.words_total = sum(self.learned.values()) + 1000
+
+    def score(self, w):
+        """How likely this word is next: how often it's used in general (your own words, names,
+        the starter list, then how common it is), mixed with how often it follows the last word.
+        The more often the last word has been typed, the more the second part counts."""
+        general = (self.learned.get(w, 0) + self.base_score.get(w, 0) / len(BASE_WORDS) * 2
+                   + min(self.names.get(w, 0), 50) * 0.02  # names (contacts) come up easily
+                   + math.log10(self.freq.get(w, 0) + 1) * 0.05) / self.words_total
+        after = self.after_prev.get(w, 0) + 0.3 * self.after_base.get(w, 0)
+        return (after + 2 * general) / (self.after_total + 2)
 
     def is_known(self, w):
-        return w in self.known or w in self.learned or w in self.base_score or w in self.names
+        """A real word, a name, or one you've typed at least NEW_WORD_TIMES times (so not just a typo)."""
+        return w in self.known or w in self.base_score or w in self.names or w in self.name_forms \
+            or self.learned.get(w, 0) >= NEW_WORD_TIMES
 
     def is_name(self, w):
         """Show this word with a capital? Days, months, contacts, and words you capitalize."""
@@ -1923,15 +2135,16 @@ class SwitchKeyboard:
             pool = pool | set(self.pairs.get(self.prev_word, {})) | set(self.base_pairs.get(self.prev_word, {}))
         if b:
             pool = [w for w in pool if w.startswith(b) and w != b]
-        pool = [w for w in pool if not BLOCKED_WORDS.match(w)]
+        pool = [w for w in pool if self.is_known(w) and not BLOCKED_WORDS.match(w)]
+        self.start_scoring()
         best = sorted(pool, key=self.score, reverse=True)[:5]
         # spell check: few or no real words start with these letters -> offer the closest words
         fixes = []
         if self.spell and len(b) >= 3 and len(best) < 5 and not self.is_known(b):
-            try:
-                cands = self.spell.candidates(b) or set()
-            except Exception:
-                cands = set()
+            cands = self.fix_cache.get(b)
+            if cands is None:  # look them up in the background; found_fixes() adds them
+                cands = ()
+                self.look_up_fixes(b)
             cands = [w for w in cands if w != b and w not in best and not BLOCKED_WORDS.match(w)]
             fixes = sorted(cands, key=lambda w: (self.learned.get(w, 0), self.known.get(w, 0)),
                            reverse=True)[:5 - len(best)]
@@ -1940,12 +2153,62 @@ class SwitchKeyboard:
         cap = (bool(self.buffer) and self.buffer[0].isupper()) or (not self.buffer and self.shift)
         self.preds = [self.show_word(w, cap) for w in fixes + best]
 
+    def spelling_fixes(self, word):
+        """Real words one change away, or if there are none, two changes away. Same answers as the
+        spell checker's own candidates(), but in small steps, so the switch never has to wait."""
+        near = self.spell.edit_distance_1(word)
+        found = self.spell.known(near)
+        if not found:
+            for w in near:
+                if self.fix_q is not None and not self.fix_q.empty():
+                    return None  # you typed on: stop, and look up the newer word
+                found |= {x for x in self.spell.edit_distance_1(w) if x in self.known}
+                time.sleep(0.001)  # let the keyboard go first
+        return self.spell.known(found)
+
+    def look_up_fixes(self, b):
+        """Find spelling fixes in the background: a long word can take a second, and the
+        switch has to keep working meanwhile."""
+        if self.fix_q is None:
+            import threading
+            self.fix_q = queue.Queue()
+
+            def work():
+                while True:
+                    word = self.fix_q.get()
+                    while not self.fix_q.empty():  # typed on already: only the newest matters
+                        word = self.fix_q.get()
+                    try:
+                        found = self.spelling_fixes(word)
+                    except Exception:
+                        found = ()
+                    if found is None:
+                        continue
+                    self.tray_jobs.put(lambda w=word, f=tuple(found): self.found_fixes(w, f))
+            threading.Thread(target=work, daemon=True).start()
+        self.fix_q.put(b)
+
+    def found_fixes(self, b, found):
+        if len(self.fix_cache) > 500:
+            self.fix_cache.clear()
+        self.fix_cache[b] = found
+        if not found or self.buffer.lower() != b:
+            return
+        if self.visible and self.page == "letters" and self.mode == "scan" and self.level == "key" and self.r == 0 \
+                and not self.resting:
+            return  # a guess is being picked right now: don't change the words now
+        self.update_predictions()
+        if self.visible:
+            self.paint()
+
     def pick_word(self, i):
         if i >= len(self.preds):
             return
         word = self.preds[i]
         typed = self.buffer
         self.clear_mods()
+        if self.secret() is not False:
+            self.skip_learn = True
         if word.lower() in self.fix_words or not word.startswith(typed):
             # spelling fix, or a name that needs its capital: erase what was typed and put in the word
             for _ in typed:
@@ -2177,7 +2440,7 @@ class SwitchKeyboard:
             down = False
         down = down or bool(user32.GetAsyncKeyState(0x13) & 0x8000)  # Pause/Break = test switch
         if os.environ.get("SWITCH_KEYBOARD_TEST"):
-            down = False
+            down = False  # a test copy ignores the switch, so it never acts beside the real keyboard
         now = time.time()
         if down and not self.was_down and now - self.last_press > 0.25:
             self.last_press = now

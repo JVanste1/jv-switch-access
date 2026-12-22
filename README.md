@@ -25,7 +25,7 @@ Any one of these:
 Only one switch is needed. Scanning is automatic.
 
 ## Installing
-Download `JV-Switch-Access-Setup-1.1.exe` from **Releases** on this project's GitHub page and run it.
+Download `JV-Switch-Access-Setup-1.2.exe` from **Releases** on this project's GitHub page and run it.
 Windows may say the publisher is unknown, because the installer isn't signed.
 
 Setup first asks if it should also work in programs that run as administrator:
@@ -46,6 +46,8 @@ Right-click its icon by the clock to close it. Remove it in Windows Settings, un
 - It makes **no network connections**. It doesn't check for updates, so look on GitHub for new versions.
 - To guess words, it saves words you type, in plain files, in the `JV Switch Access` folder in your
   user folder. That can include things like names. Delete that folder to erase them.
+- It doesn't save what you type in password boxes it recognizes. Some programs don't say when a box is
+  for a password, so letters typed there could still be saved.
 
 ## Limits
 - It works in programs that run as administrator only if you choose Yes during setup.
